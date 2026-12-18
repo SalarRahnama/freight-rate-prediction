@@ -8,7 +8,7 @@ from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph
 
-from .evaluate import CHART, MAIN
+from .evaluate import CHART, MAIN, ORIGINAL
 from .model import BANDS, PARAMS, ROUNDS
 
 INK = "#133144"
@@ -113,13 +113,13 @@ def overview(canvas, out, scores, signals):
     a, b = data["development"], data["future"]
     stats = pd.read_csv(out / "development_ranges.csv", index_col=0)
     pool = scores.query("stage == 'pooled'").set_index("model")
-    last = scores.query("stage == 'holdout'").set_index("model")
+    last = scores.query("stage == 'diagnostic'").set_index("model")
     p = Page(canvas, 1, "Data audit", "Forecasting the posted price per load")
     p.paragraph(f"I forecast total posted rates in US dollars for {b['rows']:,} November and December loads. "
-                f"The selected model cut mean absolute error (MAE) by <b>{dollars(pool.loc['baseline','mae'] - pool.loc[MAIN,'mae'])}</b> "
-                f"per load in selection, then <b>lost to the baseline by "
-                f"{dollars(last.loc[MAIN,'mae'] - last.loc['baseline','mae'])}</b> in September and October. "
-                "Systematic underpricing is the main risk.", 11.6)
+                f"Giving recent loads more weight reduced mean absolute error (MAE) by "
+                f"<b>{dollars(pool.loc[ORIGINAL,'mae'] - pool.loc[MAIN,'mae'])}</b> per load on the original "
+                f"folds and <b>{dollars(last.loc[ORIGINAL,'mae'] - last.loc[MAIN,'mae'])}</b> on the previously "
+                "examined September-October window. Underpricing remains a risk.", 11.6)
     p.heading("Coverage and data quality")
     p.table(["2025 window", "Loads", "Days", "Missing wt.", "Negative wt.", "Missing index"],
             [[name, f"{r['rows']:,}", str(r["days"]), str(r["missing_weight"]),
@@ -171,11 +171,10 @@ def score_table(p, frame, labels, highlight):
 
 
 def comparison(canvas, scores):
-    p = Page(canvas, 2, "Model selection", "Three forward tests before the holdout")
-    p.paragraph("Each expanding window starts on January 1 and stops before the next two full calendar "
-                "months, matching the forecast horizon. A strict date check keeps each day intact. "
-                "The initial audit included September and October correlations and tails. I reserved "
-                "their model scores until the features, algorithms and settings were locked.")
+    p = Page(canvas, 2, "Model selection", "A small gain across three forward tests")
+    p.paragraph("Training expands from January 1 through the day before each two-month forecast, "
+                "matching the final horizon. Each day stays intact. Category levels, coordinate lookups "
+                "and trees use training rows alone. No IDs, positions or target encodings enter the model.")
     p.heading("Dollar MAE by forecast window")
     rows = []
     for _, group in scores.query("stage == 'selection'").groupby("test_from"):
@@ -184,69 +183,72 @@ def comparison(canvas, scores):
         def fmt(d):
             return pd.Timestamp(d).strftime("%b %d")
         rows.append([fmt(r.train_to), f"{int(r.train_n):,}", fmt(r.test_from) + " - " + fmt(r.test_to),
-                     f"{r.n:,}", *[f"{g.loc[k,'mae']:.2f}" for k in ("baseline", CHART, MAIN)]])
-    p.table(["Train to", "Train n", "Test dates", "Test n", "Baseline", "RPM", "RPM + index"],
-            rows, [61, 58, 106, 59, 76, 69, 95])
+                     f"{r.n:,}", *[f"{g.loc[k,'mae']:.2f}" for k in ("baseline", CHART, ORIGINAL, MAIN)]])
+    p.table(["Train to", "Train n", "Test dates", "Test n", "Baseline", "RPM", "Index v1", "Index v2"],
+            rows, [56, 55, 96, 55, 66, 58, 69, 69])
     p.paragraph("<b>Baseline.</b> Multiply miles by the training median RPM for equipment and mileage band. "
                 "Fall back to the equipment median, then the global median. Bands start at 0, 250, 500, "
                 "1,000 and 1,500 miles.")
-    p.paragraph(f"<b>LightGBM.</b> I used CPU trees with absolute loss, {ROUNDS} fixed rounds, "
+    p.paragraph(f"<b>LightGBM.</b> I used absolute loss, {ROUNDS} CPU rounds, "
                 f"{PARAMS['num_leaves']} leaves and learning rate {PARAMS['learning_rate']}. "
-                "The trees capture nonlinear distance effects and interactions with equipment, weight, weekday, "
-                "endpoint categories, supplied coordinates and signed changes in latitude and longitude. "
-                "Training RPM removes much of the scale effect of mileage. Multiplying by miles restores total dollars.")
+                "Trees capture nonlinear effects of distance, equipment, weight, weekday, cities, supplied "
+                "coordinates and directional differences. RPM predictions are multiplied by miles.")
+    p.paragraph("<b>One change.</b> Both index models add the market index to plain RPM features. "
+                "V2 halves each training load's weight every 30 calendar days back from the latest "
+                "training date. Recent prices can better reflect changing conditions while all loads "
+                "still contribute. The monthly half-life is a practical assumption. I did no half-life "
+                "search or dollar correction.")
     pool = scores.query("stage == 'pooled'").set_index("model")
     p.heading(f"Pooled selection results   /   {pool.loc[MAIN,'n']:,} loads")
     score_table(p, pool, [("baseline", "Median RPM baseline"), ("direct", "Direct dollars"),
                           (CHART, "RPM, chart inputs"), ("quote", "RPM + quote"),
-                          ("direct_market", "Direct dollars + index"), (MAIN, "RPM + index")], [5])
-    p.paragraph("I chose the lowest pooled dollar MAE across all out-of-fold loads. RPM with the index won "
-                "each two-month window, though its July-August advantage over plain RPM was small. "
-                "Adding quotes alone hurt pooled MAE. No ranking metric was supplied.")
-    p.paragraph("MAE averages absolute errors. RMSE takes the square root of mean squared errors. "
-                "WAPE divides total absolute error by total absolute actual dollars. Bias averages forecast "
-                "minus actual. All except WAPE are dollars per load.", 9.8, GREY)
-    p.heading("Leakage controls")
-    p.paragraph("Each fit learns its city map, categories, tree splits and missing-value paths only from "
-                "earlier rows. No target encodings, IDs, positions or year-long seasonal trend enter the "
-                "trees. Only weekday uses the date. Final inputs serve for diagnostics and inference only.")
+                          ("direct_market", "Direct dollars + index"),
+                          (ORIGINAL, "RPM + index, v1"), (MAIN, "RPM + index, recent v2")], [6])
+    p.paragraph("V1 had the lowest pooled MAE among the original models. V2 improved every original "
+                "fold and had the lowest pooled MAE overall. The pool counts each March-August load "
+                "once. All evaluation metrics give each load equal weight. No ranking metric was supplied.")
+    p.paragraph("MAE averages absolute errors. RMSE is the square root of mean squared errors. "
+                "WAPE divides total absolute error by total absolute actual dollars. Bias averages "
+                "forecast minus actual. All except WAPE are dollars per load.", 9.8, GREY)
     p.finish()
 
 
 def error_analysis(canvas, scores, signals, groups):
-    p = Page(canvas, 3, "Temporal evaluation", "The baseline wins in September and October")
-    h = scores.query("stage == 'holdout'").set_index("model")
-    p.paragraph(f"After training on {int(h.loc[MAIN,'train_n']):,} January-August loads, I evaluated "
-                f"{h.loc[MAIN,'n']:,} September-October loads separately. The selected model underpriced "
-                f"by <b>{dollars(-h.loc[MAIN,'bias'])} on average</b>. I kept the original decision and "
-                "made no holdout-based adjustment.")
-    score_table(p, h, [("baseline", "Median RPM baseline"), (MAIN, "RPM + index, locked"),
-                       (CHART, "RPM, chart inputs")], [1])
+    p = Page(canvas, 3, "Retrospective diagnostic", "September and October still show bias")
+    h = scores.query("stage == 'diagnostic'").set_index("model")
+    p.paragraph(f"I trained on {int(h.loc[MAIN,'train_n']):,} January-August loads and evaluated "
+                f"{h.loc[MAIN,'n']:,} September-October loads. After v1 results revealed drift, an independent "
+                "review explored recency weighting, elapsed time and robust additive models. This motivated "
+                "v2. No fresh labeled holdout remains.")
+    score_table(p, h, [("baseline", "Median RPM baseline"), (ORIGINAL, "RPM + index, v1"),
+                       (MAIN, "RPM + index, recent v2"), (CHART, "Plain RPM, chart model")], [3])
     aug, sep = signals.iloc[7], signals.iloc[8]
     p.paragraph(f"The median market index fell from {aug.market_index_median:.3f} in August to "
                 f"{sep.market_index_median:.3f} in September while median RPM rose from "
-                f"{dollars(aug.rpm_median)} to {dollars(sep.rpm_median)}. The no-index companion "
-                "did better here. This is consistent with a changing relationship, though the comparison "
-                "cannot isolate the cause. Extreme labels also make RMSE much larger than MAE.")
-    p.heading("Where the selected model missed")
-    lookup = groups.query("stage == 'holdout' and model == @MAIN").set_index("group")
+                f"{dollars(aug.rpm_median)} to {dollars(sep.rpm_median)}. V2 still underpriced by "
+                f"{dollars(-h.loc[MAIN,'bias'])} on average. Plain RPM led here but performed worse "
+                "across the original folds. This single window cannot establish a lasting advantage.")
+    p.heading("MAE by group and signed bias for v2")
+    lookup = groups.query("stage == 'diagnostic'").set_index(["group", "model"])
     rows = []
     for label, keys in [("Month", ["Sep", "Oct"]), ("Equipment", ["Dry Van", "Flatbed", "Reefer"]),
                         ("Miles", BANDS), ("Direction", ["seen lane", "new lane"])]:
         for i, key in enumerate(keys):
-            r = lookup.loc[key]
-            rows.append([label if i == 0 else "", key, f"{r.n:,}", f"{r.mae:.2f}",
-                         f"{r.bias:+.2f}", f"{r.wape:.2%}"])
-    p.table(["Slice", "Group", "Loads", "MAE ($)", "Bias ($)", "WAPE"], rows,
-            [100, 103, 75, 82, 82, 82], [9], step=18, left=2)
-    p.paragraph("Dollar errors grow with mileage while relative errors stay closer across bands. "
+            r = lookup.loc[(key, MAIN)]
+            errors = [f"{lookup.loc[(key, model),'mae']:.2f}"
+                      for model in ("baseline", CHART, ORIGINAL, MAIN)]
+            rows.append([label if i == 0 else "", key, f"{r.n:,}", *errors, f"{r.bias:+.2f}"])
+    p.table(["Slice", "Group", "Loads", "Base $", "RPM $", "V1 $", "V2 $", "V2 bias $"], rows,
+            [76, 80, 52, 62, 60, 59, 59, 76], [9], step=17, left=2)
+    p.paragraph("V2 dollar errors grow with mileage. "
                 "All equipment groups show negative bias. Too few new lanes appear here to establish "
                 "reliability, and no natural evaluation window contains an unseen city.")
     p.heading("Separate test with four cities removed")
     s = scores.query("stage == 'stress'").set_index("model")
     p.paragraph(f"I removed Albany, Dallas, Fresno and Tampa from both endpoints in January-June "
                 f"({int(s.loc[MAIN,'train_n']):,} loads left). On {s.loc[MAIN,'n']:,} July-August "
-                f"loads touching these cities, MAE was <b>{dollars(s.loc[MAIN,'mae'])}</b> versus "
+                f"loads touching these cities, MAE was <b>{dollars(s.loc[MAIN,'mae'])}</b> for v2, "
+                f"{dollars(s.loc[ORIGINAL,'mae'])} for v1 and "
                 f"{dollars(s.loc['baseline','mae'])} for the baseline. Unseen categories follow "
                 "missing-value paths while supplied geography stays available. Four cities are only a "
                 "small proxy for the final routes.")
@@ -258,10 +260,9 @@ def december(canvas, out, scores):
     chart = pd.read_csv(out / "data" / "december_chart_inputs.csv")
     values = chart.predicted_rate
     p.paragraph("Lexington to Fort Wayne   /   360 miles   /   Dry Van   /   32,000 lb", 12, TEAL)
-    p.paragraph("The chart file supplies no market index, quote, ID or coordinates. I refit the plain "
-                "RPM companion on all labeled loads. It uses the two city names, mileage, equipment, "
-                "weight and date. Each endpoint gets the median supplied coordinates for that city "
-                "from training rows in either role. No market input is imputed for this task.")
+    p.paragraph("The chart file lacks the index, quote, ID and coordinates. I kept the original unweighted "
+                "RPM model using city names, miles, equipment, weight and date. Each fit recovers city "
+                "coordinates from the training medians across both endpoints. No index is imputed.")
     path = out / "scorer_results" / "candidate_december.png"
     # Use the pixel data for the PDF resource ID so output paths do not change it.
     image = ImageReader(str(path))
@@ -281,14 +282,24 @@ def december(canvas, out, scores):
                 "The cycle reflects historical weekday differences under fixed inputs. It cannot "
                 "estimate a holiday shock or a change in market conditions.")
     pool = scores.query("stage == 'pooled'").set_index("model")
-    final = scores.query("stage == 'holdout'").set_index("model")
+    final = scores.query("stage == 'diagnostic'").set_index("model")
     p.paragraph(f"With the same six fields at prediction time, the companion achieved "
                 f"{dollars(pool.loc[CHART,'mae'])} pooled MAE and {dollars(final.loc[CHART,'mae'])} "
-                "holdout MAE across historical routes. These estimates do not measure error for this "
+                "September-October MAE across historical routes. These estimates do not measure error for this "
                 "one lane in December.")
+    p.heading("Sensitivity to shifting the forecast by one month")
+    shifted = pd.read_csv(out / "sensitivity.csv")
+    pairs = []
+    for _, g in shifted.groupby("test_from"):
+        a = g.set_index("model").mae
+        start, end = pd.to_datetime(g.iloc[0][["test_from", "test_to"]])
+        pairs.append(f"{dollars(a[ORIGINAL])} to {dollars(a[MAIN])} in {start:%b}-{end:%b}")
+    p.paragraph("With training starting January 1, MAE fell from " + ", from ".join(pairs[:-1]) +
+                " and from " + pairs[-1] + ". These checks overlap the original windows and include "
+                "September. I kept them separate from the pool because they reuse observations.")
     p.heading("What the final file assumes")
     n = len(pd.read_csv(out / "validation_predictions.csv"))
-    p.paragraph(f"For the {n:,} final loads I refit the locked index model on all January-October rows "
+    p.paragraph(f"For the {n:,} final loads I refit the recency-weighted index model on all January-October rows "
                 "and joined forecasts to the template by unique ID. This assumes the supplied index, "
                 "where present, and load details are available when quoting. Its timing needs confirmation "
                 "before deployment. I would monitor signed errors by month and mileage and compare "

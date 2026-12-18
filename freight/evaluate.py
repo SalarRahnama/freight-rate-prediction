@@ -1,4 +1,4 @@
-"""Two-month expanding windows. Holdout is evaluated only after selection."""
+"""Two-month expanding windows with separate retrospective diagnostics."""
 import numpy as np
 import pandas as pd
 
@@ -9,14 +9,15 @@ OPTIONS = {
     "direct": {"direct": True},
     "rpm": {},
     "market": {"signal": "market_index"},
+    "market_recent": {"signal": "market_index", "recent": True},
     "direct_market": {"direct": True, "signal": "market_index"},
     "quote": {"signal": "quote_signal"},
 }
 WINDOWS = ["2025-03-01", "2025-05-01", "2025-07-01"]
 LAST = "2025-09-01"
-# Locked from pooled March-August dollar MAE, before holdout evaluation.
-MAIN, CHART = "market", "rpm"
-LOCKED = ["baseline", MAIN, CHART]
+SHIFTED = ["2025-04-01", "2025-06-01", "2025-08-01"]
+ORIGINAL, MAIN, CHART = "market", "market_recent", "rpm"
+COMPARATORS = ["baseline", ORIGINAL, MAIN, CHART]
 EXCLUDED = {"Albany", "Dallas", "Fresno", "Tampa"}
 
 
@@ -74,7 +75,7 @@ def selection(df):
 def slices(stage, frame):
     for column in ["month", "equipment", "miles", "lane"]:
         for key, part in frame.groupby(column):
-            for name in LOCKED:
+            for name in COMPARATORS:
                 yield dict(stage=stage, model=name, dimension=column, group=key,
                            **metrics(part.actual, part[name]))
 
@@ -88,13 +89,30 @@ def stress_split(df):
     return train[~touches(train)], test[touches(test)]
 
 
+def qualifies(comparison):
+    """Only original nonoverlapping windows enter the revision decision."""
+    folds = comparison.query("stage == 'selection'").pivot(
+        index="test_from", columns="model", values="mae")
+    pooled = comparison.query("stage == 'pooled'").set_index("model").mae
+    return (len(folds) == len(WINDOWS)
+            and (folds[MAIN] < folds[ORIGINAL]).all()
+            and pooled[MAIN] < pooled.drop(MAIN).min())
+
+
 def evaluate(df, out):
     development = df[df.date < LAST]
     comparison, pooled = selection(development)
-    stress, _ = evaluate_window(*stress_split(development), ["baseline", MAIN], "stress")
-    final, holdout = evaluate_window(*split(df, LAST), LOCKED, "holdout")
+    if not qualifies(comparison):
+        raise ValueError("Revision did not qualify on original folds. Stopping before inference.")
+    stress, _ = evaluate_window(*stress_split(development), ["baseline", ORIGINAL, MAIN], "stress")
+    final, diagnostic = evaluate_window(*split(df, LAST), COMPARATORS, "diagnostic")
     scores = pd.concat([comparison, pd.DataFrame(final + stress)], ignore_index=True)
     scores.to_csv(out / "metrics.csv", index=False)
-    groups = [*slices("pooled", pooled), *slices("holdout", holdout)]
+    groups = [*slices("pooled", pooled), *slices("diagnostic", diagnostic)]
     pd.DataFrame(groups).to_csv(out / "slices.csv", index=False)
+    sensitivity = []
+    for start in SHIFTED:
+        rows, _ = evaluate_window(*split(df, start), [ORIGINAL, MAIN], "sensitivity")
+        sensitivity.extend(rows)
+    pd.DataFrame(sensitivity).to_csv(out / "sensitivity.csv", index=False)
     return scores

@@ -55,12 +55,19 @@ class Features:
         return x
 
 
+def recency_weights(train):
+    """Discount older loads from this fit's last observed day, including after exclusions."""
+    age_days = (train["date"].max() - train["date"]).dt.days
+    return 2.0 ** (-age_days / 30.0)
+
+
 class RateModel:
-    def __init__(self, train, *, direct=False, signal=None):
+    def __init__(self, train, *, direct=False, signal=None, recent=False):
         self.features = Features(train, signal)
         self.direct = direct
         y = train[TARGET] if direct else train[TARGET] / train.distance
-        dataset = lgb.Dataset(self.features.transform(train), label=y,
+        weights = recency_weights(train) if recent else None
+        dataset = lgb.Dataset(self.features.transform(train), label=y, weight=weights,
                               categorical_feature=CATEGORICAL)
         self.booster = lgb.train(PARAMS, dataset, num_boost_round=ROUNDS)
 
