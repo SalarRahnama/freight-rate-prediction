@@ -1,0 +1,8 @@
+*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/freight/
+!/freight/*.py
+!/tests/
+!/tests/test_*.py
