@@ -2,9 +2,9 @@
 import json
 
 import pandas as pd
-from PIL import Image
 from reportlab.lib.colors import HexColor
 from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Paragraph
 
@@ -263,10 +263,12 @@ def december(canvas, out, scores):
                 "weight and date. Each endpoint gets the median supplied coordinates for that city "
                 "from training rows in either role. No market input is imputed for this task.")
     path = out / "scorer_results" / "candidate_december.png"
-    with Image.open(path) as img:
-        height = W * img.height / img.width
+    # Use the pixel data for the PDF resource ID so output paths do not change it.
+    image = ImageReader(str(path))
+    width, pixels = image.getSize()
+    height = W * pixels / width
     p.y += height + 5
-    p.c.drawImage(str(path), LEFT, HEIGHT - p.y, width=W, height=height)
+    p.c.drawImage(image, LEFT, HEIGHT - p.y, width=W, height=height)
     p.y += 8
     p.paragraph(f"Original scorer output. All {len(chart)} points are model estimates, with no observed "
                 "December prices or smoothing.", 9.5, GREY)
